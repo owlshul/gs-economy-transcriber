@@ -43,6 +43,14 @@ STATE_FILE = Path("/content/transcribe_state.json")
 LOG_FILE = Path("/content/transcribe.log")
 DURATIONS_CACHE = Path("/content/video_durations.json")
 
+# Optional Hinglish Romanizer (keeps every Hindi word in English/Roman script without dropping anything)
+try:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    sys.path.insert(0, "/content")
+    from hinglish import to_hinglish as _to_hinglish
+except Exception:
+    _to_hinglish = None
+
 INITIAL_PROMPT = (
     "Welcome to this UPSC GS Economy lecture in Indian English. Today we will discuss "
     "monetary policy and fiscal policy using examples from the RBI, MPC, NCERT, Prelims, "
@@ -84,10 +92,11 @@ def handle_signal(signum, frame):
     log(f"WARN: Received signal {signum}; will stop cleanly after current step.")
 
 
-def discover_videos() -> List[Dict]:
+def discover_videos(source_dir: Path, output_dir: Path, skip_numbered_upto: int = 10) -> List[Dict]:
     main_vids = []
     sprint_vids = []
-    for p in SOURCE_DIR.iterdir():
+    other_vids = []
+    for p in source_dir.iterdir():
         if not p.is_file():
             continue
         if p.suffix.lower() not in (".mp4", ".mov", ".mkv", ".webm"):
@@ -95,21 +104,24 @@ def discover_videos() -> List[Dict]:
         m_main = MAIN_NUM_RE.match(p.name)
         if m_main:
             num = int(m_main.group(1))
-            if num <= 10:
-                continue  # Already transcribed 01-10; never touch
+            if skip_numbered_upto > 0 and num <= skip_numbered_upto:
+                continue  # Already transcribed; never touch
             main_vids.append((num, p))
             continue
         m_sprint = SPRINT_NUM_RE.match(p.name)
         if m_sprint:
             num = int(m_sprint.group(1))
             sprint_vids.append((num, p))
+            continue
+        other_vids.append(p)
     main_vids.sort(key=lambda x: x[0])
     sprint_vids.sort(key=lambda x: x[0])
-    ordered = [p for _, p in main_vids] + [p for _, p in sprint_vids]
+    other_vids.sort(key=lambda x: x.name.lower())
+    ordered = [p for _, p in main_vids] + [p for _, p in sprint_vids] + other_vids
 
     items = []
     for idx, p in enumerate(ordered, start=1):
-        out_path = OUTPUT_DIR / f"{p.stem}.txt"
+        out_path = output_dir / f"{p.stem}.txt"
         items.append(
             {
                 "index": idx,
@@ -263,11 +275,17 @@ def collapse_inline_repetitions(text: str) -> Tuple[str, int]:
     return text, count
 
 
-def format_paragraphs(segments: List[Tuple[float, float, str]]) -> Tuple[str, int, int]:
+def format_paragraphs(
+    segments: List[Tuple[float, float, str]],
+    devanagari_mode: str = "strip",
+) -> Tuple[str, int, int]:
     """
-    Join segments into clean readable paragraphs (Transcript 10.txt style, no timestamps).
-    Breaks paragraphs on pauses >= 2.2s or after ~110 words once ending a sentence.
-    Returns (text, devanagari_count, deduped_count).
+    Join segments into clean readable paragraphs (plain text, no timestamps).
+    devanagari_mode:
+      - 'strip': remove Devanagari chars (English-only lectures)
+      - 'romanize': convert Devanagari -> readable Hinglish ASCII script (lossless!)
+      - 'keep': preserve Devanagari verbatim
+    Returns (text, devanagari_char_count_seen, deduped_count).
     """
     paragraphs: List[str] = []
     cur_parts: List[str] = []
@@ -279,17 +297,23 @@ def format_paragraphs(segments: List[Tuple[float, float, str]]) -> Tuple[str, in
     devanagari_count = 0
 
     for start, end, raw_text in segments:
-        txt = re.sub(r"\s+", " ", (raw_text or "").strip())
+        txt = re.sub(r"\s+", " ", (raw_text or "").replace("\ufffd", "").strip())
         if not txt:
             continue
         dev_matches = DEVANAGARI_RE.findall(txt)
         if dev_matches:
             devanagari_count += sum(len(m) for m in dev_matches)
-            # Flag rather than silently dropping words so we know if any occurred;
-            # user requested NO Devanagari script in output files, so strip it cleanly.
-            txt = re.sub(r"\s+", " ", DEVANAGARI_RE.sub("", txt)).strip()
-            if not txt:
-                continue
+            if devanagari_mode == "strip":
+                txt = re.sub(r"\s+", " ", DEVANAGARI_RE.sub("", txt)).strip()
+                if not txt:
+                    continue
+            elif devanagari_mode == "romanize":
+                if _to_hinglish is None:
+                    raise RuntimeError("hinglish.py not found for romanize mode")
+                txt = re.sub(r"\s+", " ", _to_hinglish(txt)).strip()
+                if not txt:
+                    continue
+            # 'keep' leaves txt untouched
 
         txt, inline_fixes = collapse_inline_repetitions(txt)
         if inline_fixes:
@@ -342,19 +366,34 @@ def is_completed_output(path: Path) -> bool:
 
 
 def main():
+    global SOURCE_DIR, OUTPUT_DIR, STATE_FILE, LOG_FILE, DURATIONS_CACHE
     parser = argparse.ArgumentParser()
+    parser.add_argument("--source-dir", default=str(SOURCE_DIR))
+    parser.add_argument("--output-dir", default="")
+    parser.add_argument("--title", default="GS Economy Lecture Transcription")
+    parser.add_argument("--skip-numbered-upto", type=int, default=10, help="Skip videos numbered <= N (0 to include all)")
+    parser.add_argument("--prompt", default="", help="Custom initial_prompt override")
+    parser.add_argument("--devanagari-mode", default="strip", choices=["strip", "romanize", "keep"])
+    parser.add_argument("--multilingual", action="store_true", help="Enable per-chunk multilingual detection")
+    parser.add_argument("--durations-cache", default=str(DURATIONS_CACHE))
     parser.add_argument("--model", default="large-v3-turbo")
     parser.add_argument("--compute-type", default="float16")
     parser.add_argument("--task", default="transcribe", choices=["transcribe", "translate"])
-    parser.add_argument("--language", default="en")
+    parser.add_argument("--language", default="en", help="Language code or 'auto' for auto-detect")
     parser.add_argument("--beam-size", type=int, default=5)
     parser.add_argument("--batch-size", type=int, default=0, help="0 = standard WhisperModel; >0 = BatchedInferencePipeline")
     parser.add_argument("--vad-min-silence-ms", type=int, default=500)
-    parser.add_argument("--only", type=str, default="", help="Comma-separated 1-based lecture indices from the 58-item queue OR video numbers (e.g., '11. ' matched via filename prefix)")
+    parser.add_argument("--only", type=str, default="", help="Comma-separated 1-based lecture indices or exact prefix tokens")
     parser.add_argument("--limit", type=int, default=0, help="Max number of uncompleted videos to process in this run (0 = all)")
     parser.add_argument("--overwrite", action="store_true", help="Re-transcribe even if .txt already exists")
-    parser.add_argument("--preview-only", action="store_true", help="List discovered 58 videos and exit")
+    parser.add_argument("--preview-only", action="store_true", help="List discovered videos and exit")
     args = parser.parse_args()
+
+    SOURCE_DIR = Path(args.source_dir)
+    OUTPUT_DIR = Path(args.output_dir) if args.output_dir else (SOURCE_DIR / "transcripts")
+    DURATIONS_CACHE = Path(args.durations_cache)
+    active_prompt = args.prompt if args.prompt else INITIAL_PROMPT
+    lang_cfg = None if (not args.language or args.language.lower() == "auto") else args.language
 
     signal.signal(signal.SIGTERM, handle_signal)
     signal.signal(signal.SIGINT, handle_signal)
@@ -362,15 +401,12 @@ def main():
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     TMP_DIR.mkdir(parents=True, exist_ok=True)
 
-    videos = discover_videos()
+    videos = discover_videos(SOURCE_DIR, OUTPUT_DIR, skip_numbered_upto=args.skip_numbered_upto)
     if args.preview_only:
-        print(f"Discovered {len(videos)} videos:")
+        print(f"Discovered {len(videos)} videos in {SOURCE_DIR}:")
         for v in videos:
             print(f"  {v['index']:2d}. {v['filename']}  ->  {Path(v['output_path']).name}")
         return
-
-    if len(videos) != 58:
-        log(f"WARN: Expected 58 remaining videos, found {len(videos)}")
 
     # Populate cached durations & check already completed transcripts
     dur_cache = load_durations_cache()
@@ -409,11 +445,13 @@ def main():
 
     run_start = time.time()
     state = {
+        "title": args.title,
         "status": "starting",
         "model": args.model,
         "compute_type": args.compute_type,
         "task": args.task,
-        "language": args.language or "auto",
+        "language": lang_cfg or "auto",
+        "devanagari_mode": args.devanagari_mode,
         "beam_size": args.beam_size,
         "batch_size": args.batch_size,
         "total_videos": len(videos),
@@ -607,12 +645,12 @@ def main():
                     )
                 recompute_and_save(force=True)
 
-                lang_arg = args.language if args.language else None
+                lang_arg = lang_cfg
                 kw = dict(
                     task=args.task,
                     language=lang_arg,
                     beam_size=args.beam_size,
-                    initial_prompt=INITIAL_PROMPT,
+                    initial_prompt=active_prompt,
                     vad_filter=True,
                     vad_parameters=dict(min_silence_duration_ms=args.vad_min_silence_ms, speech_pad_ms=250),
                     condition_on_previous_text=False,
@@ -620,6 +658,8 @@ def main():
                     repetition_penalty=1.08,
                     compression_ratio_threshold=2.2,
                 )
+                if args.multilingual:
+                    kw["multilingual"] = True
                 if args.batch_size > 0:
                     kw["batch_size"] = args.batch_size
                     # BatchedInferencePipeline handles condition_on_previous_text internally
@@ -649,6 +689,10 @@ def main():
                     pct = (pos_sec / audio_dur * 100.0) if audio_dur > 0 else 0.0
                     spd = pos_sec / elapsed
 
+                    if _to_hinglish and args.devanagari_mode == "romanize":
+                        live_snippet = _to_hinglish(txt)[-280:] if txt else ""
+                    else:
+                        live_snippet = txt[-280:] if txt else ""
                     with STATE_LOCK:
                         v["processed_sec"] = round(pos_sec, 1)
                         v["progress"] = round(min(99.5, pct), 1)
@@ -663,7 +707,7 @@ def main():
                                 "speed_x": v["speed_x"],
                                 "segments": seg_count,
                                 "words": word_count,
-                                "latest_text": txt[-280:] if txt else "",
+                                "latest_text": live_snippet,
                             }
                         )
                     recompute_and_save(force=False)
@@ -682,7 +726,7 @@ def main():
                     state["active"]["stage"] = "writing"
                 recompute_and_save(force=True)
 
-                text_out, dev_cnt, dedup_cnt = format_paragraphs(collected)
+                text_out, dev_cnt, dedup_cnt = format_paragraphs(collected, devanagari_mode=args.devanagari_mode)
                 if len(text_out.strip()) < 20:
                     raise RuntimeError("Transcript output unexpectedly empty!")
 
@@ -708,7 +752,8 @@ def main():
 
                 warn_bits = []
                 if dev_cnt:
-                    warn_bits.append(f"WARN: stripped {dev_cnt} Devanagari chars")
+                    verb = "romanized" if args.devanagari_mode == "romanize" else ("kept" if args.devanagari_mode == "keep" else "stripped")
+                    warn_bits.append(f"{verb} {dev_cnt} Devanagari chars")
                 if dedup_cnt:
                     warn_bits.append(f"deduped {dedup_cnt} repeated segs")
                 extra = (" | " + ", ".join(warn_bits)) if warn_bits else ""

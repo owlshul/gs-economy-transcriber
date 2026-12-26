@@ -72,8 +72,51 @@ python3 transcribe_pipeline.py --model large-v3-turbo --compute-type float16 --b
 
 ## Files
 
-- `transcribe_pipeline.py` — Main pipelined GPU transcription runner with atomic writes, resumability, repetition/Devanagari cleanup, and live state reporting.
-- `live_dashboard.py` — Dark-mode `aiohttp` live progress dashboard (polls `/api/state` every 5s).
+- `transcribe_pipeline.py` — Main pipelined GPU transcription runner with atomic writes, resumability, repetition cleanup, configurable `--devanagari-mode` (`strip` | `romanize` | `keep`), and live state reporting.
+- `hinglish.py` — Phonetic Devanagari→Hinglish (Roman/English script) transliterator with natural Hindi schwa deletion and spoken-Hindi override dictionary (zero diacritics, zero dropped words, leaves English untouched).
+- `live_dashboard.py` — Dark-mode `aiohttp` live progress dashboard (polls `/api/state` every 5s, dynamic course title).
 - `tunnel_manager.py` — Auto-reconnecting tunnel wrapper (`cloudflared` primary, `localhost.run` fallback).
 - `bench_11.py` — Benchmark script comparing `float16` vs `int8_float16`, sequential vs batched, `beam_size=1` vs `5`, and `transcribe` vs `translate`.
 - `requirements.txt` — Python dependencies.
+
+## Hinglish Mode (English + Hindi Verbatim in Roman Script)
+
+For bilingual Hindi+English lectures (e.g., *Modern Indian History by Himanshu Khatri*, 38 `.mkv` videos, ~3.5–3.9h each), use `--language hi --devanagari-mode romanize` with a short Hinglish prompt so Whisper captures **both** Hindi and English faithfully without dropping anything, then converts Devanagari runs into readable Roman Hinglish (`accha, dekhna theek hai`).
+
+### Benchmark (Lecture 01, 2-min bilingual slice at `01h15m`)
+
+| Model | Prompt | Speed | Words | Notes |
+|---|---|---:|---:|---|
+| `large-v3-turbo` | `hi`, no prompt | 27.5x | 218 | Dropped opening English sentence |
+| **`large-v3-turbo`** | **`hi`, short Hinglish prompt** | **20.5x** | **281** | **Selected: full Hindi+English verbatim, ~2.3x faster** |
+| `large-v3` | `hi`, no prompt | 10.3x | 247 | Turned English words into Devanagari phonetics |
+| `large-v3` | `hi`, long English prompt | 8.6x | 110 | Echoed prompt & dropped speech |
+| `large-v3` | `hi`, short Hinglish prompt | 8.9x | 293 | Good quality, but ~2.3x slower |
+
+Full Lecture 01 validation run (`231.3 min` / 3h 51m, `batch_size=16`, `beam_size=5`):
+- Audio extraction (`ffmpeg`): **65.0s** (444.2 MB WAV, deleted immediately after)
+- GPU transcription: **324.8s (42.7x realtime)**
+- Output: **26,637 words**, **146.2 KB**, **259 clean paragraphs**, **30,687 Devanagari chars romanized → 0 remaining**, **0 repetition loops**
+
+### Usage (Hinglish Mode)
+
+```bash
+python3 transcribe_pipeline.py \
+  --source-dir "/path/to/videos" \
+  --output-dir "/path/to/videos/transcripts" \
+  --durations-cache /content/hk_durations.json \
+  --title "Himanshu Khatri — Modern Indian History (Hinglish)" \
+  --skip-numbered-upto 0 \
+  --model large-v3-turbo \
+  --compute-type float16 \
+  --task transcribe \
+  --language hi \
+  --devanagari-mode romanize \
+  --prompt "Modern Indian History lecture in Hindi and English. Accha, dekhna theek hai. British East India Company, Mughals, Marathas, Revolt of 1857, Congress, Gandhi, Prelims, Mains." \
+  --beam-size 5 \
+  --batch-size 16
+```
+
+## Completed Run Results
+
+- **GS Economy** (58 videos, English-only mode): `58/58` completed, `126.61h` audio, `722,714 words` (`3.90 MB`), `49.09x` avg speed, `0` errors, `0` Devanagari remaining.

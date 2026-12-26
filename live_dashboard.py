@@ -285,7 +285,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <div class="wrap">
   <header>
     <div class="title-block">
-      <h1>GS Economy Lecture Transcription</h1>
+      <h1 id="page-title">Lecture Transcription Dashboard</h1>
       <div class="subtitle">
         <span class="chip"><span id="status-dot" class="pulse"></span><span id="run-status">Loading...</span></span>
         <span class="chip" id="model-chip">Model: —</span>
@@ -366,8 +366,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
   <div class="card">
     <div class="section-title">
-      <span>All 58 Lectures</span>
-      <span class="muted" id="table-count" style="font-size:0.78rem;">58 items</span>
+      <span>All Lectures</span>
+      <span class="muted" id="table-count" style="font-size:0.78rem;">0 items</span>
     </div>
     <div class="controls">
       <button class="btn active" data-filter="all">All</button>
@@ -475,6 +475,10 @@ function renderTable(data) {
 
 function render(data) {
   lastData = data;
+  if (data.title) {
+    document.getElementById('page-title').textContent = data.title;
+    document.title = data.title;
+  }
   const status = data.status || 'initializing';
   document.getElementById('run-status').textContent = status.toUpperCase();
   const dot = document.getElementById('status-dot');
