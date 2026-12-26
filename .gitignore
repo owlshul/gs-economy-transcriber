@@ -1,0 +1,18 @@
+# Ignore runtime artifacts, transcripts, media, logs, and local state
+*.mp4
+*.mov
+*.mkv
+*.webm
+*.wav
+*.wav.part
+*.txt
+!requirements.txt
+*.log
+*.json
+*.tmp
+transcribe_tmp/
+drive/
+cloudflared
+__pycache__/
+*.pyc
+.env
